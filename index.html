@@ -2353,19 +2353,83 @@
       /* ======================================================================= */
       /* AUTHENTICATION & PAGE NAVIGATION                                        */
       /* ======================================================================= */
+      /* ======================================================================= */
+      /* AUTHENTICATION & PAGE NAVIGATION                                        */
+      /* Demo-mode persistent session: survives refresh, expires after 7 days.   */
+      /* Production deployments should replace this with server-side sessions.   */
+      /* ======================================================================= */
+      const AUTH_STORAGE_KEY = "aquasense_auth_session_v1";
+      const AUTH_SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+      function saveAuthSession(username) {
+        try {
+          localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({
+            authenticated: true,
+            username: username,
+            createdAt: Date.now(),
+            expiresAt: Date.now() + AUTH_SESSION_MAX_AGE_MS
+          }));
+          return true;
+        } catch (err) {
+          console.warn("Could not persist AquaSense login session:", err);
+          return false;
+        }
+      }
+
+      function hasValidAuthSession() {
+        try {
+          const raw = localStorage.getItem(AUTH_STORAGE_KEY);
+          if (!raw) return false;
+          const session = JSON.parse(raw);
+          const valid = session &&
+            session.authenticated === true &&
+            typeof session.expiresAt === "number" &&
+            session.expiresAt > Date.now() &&
+            typeof session.username === "string" &&
+            session.username.length > 0;
+
+          if (!valid) localStorage.removeItem(AUTH_STORAGE_KEY);
+          return !!valid;
+        } catch (err) {
+          try { localStorage.removeItem(AUTH_STORAGE_KEY); } catch (_) {}
+          return false;
+        }
+      }
+
+      function showAuthenticatedApp(reconnect) {
+        document.getElementById("loginPage").style.display = "none";
+        document.getElementById("mainApp").style.display = "block";
+        showPage("dashboardPage");
+        if (reconnect) connectMQTT();
+      }
+
+      function restoreAuthSession() {
+        if (hasValidAuthSession()) {
+          showAuthenticatedApp(true);
+          return true;
+        }
+        document.getElementById("mainApp").style.display = "none";
+        document.getElementById("loginPage").style.display = "flex";
+        return false;
+      }
+
       function handleLoginSubmit(ev) {
         if (ev) ev.preventDefault();
         const username = document.getElementById("username").value.trim();
-        const password = document.getElementById("password").value.trim();
+        const password = document.getElementById("password").value;
         const errBox = document.getElementById("loginMessage");
 
         if (username === "aquasense" && password === "irrigation2026") {
           errBox.style.display = "none";
           errBox.textContent = "";
-          document.getElementById("loginPage").style.display = "none";
-          document.getElementById("mainApp").style.display = "block";
-          connectMQTT();
-          showPage("dashboardPage");
+          const saved = saveAuthSession(username);
+          if (!saved) {
+            errBox.textContent = "Login could not be remembered by this browser. Check browser storage settings.";
+            errBox.style.display = "block";
+            return;
+          }
+          document.getElementById("password").value = "";
+          showAuthenticatedApp(true);
         } else {
           errBox.textContent = "Invalid username or password.";
           errBox.style.display = "block";
@@ -2373,6 +2437,7 @@
       }
 
       function logout() {
+        try { localStorage.removeItem(AUTH_STORAGE_KEY); } catch (err) {}
         if (mqttClient) {
           try { mqttClient.end(true); } catch (e) {}
           mqttClient = null;
@@ -3826,6 +3891,8 @@
         initEventHandlers();
         renderComboboxOptions();
         renderActiveMasterView();
+        // Restore a valid remembered login after a browser refresh.
+        restoreAuthSession();
       });
     })();
   </script>
