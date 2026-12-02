@@ -2169,8 +2169,13 @@
       // Values can be a live topic string (cmd/status derived automatically) or
       // { live: "...", cmd: "...", status: "..." } for explicit topic overrides.
       const DEFAULT_MASTER_TOPICS = {
-        "moses_kaaga_9x7p2": "aquasense/moses_kaaga_9x7p2/live"
-        // Add additional 1:1 master mappings here, e.g.:
+        // Existing deployment mapping retained.
+        "moses_kaaga_9x7p2": "aquasense/moses_kaaga_9x7p2/live",
+
+        // AquaSense Kenya master currently being tested.
+        "KE006": "aquasense/KE006/live"
+
+        // Add further masters here, each with its own dedicated live topic.
         // "KE001": "aquasense/KE001/live",
         // "KE002": { live: "farm_north/master2/live", cmd: "farm_north/master2/cmd", status: "farm_north/master2/status" }
       };
@@ -2237,11 +2242,18 @@
         return undefined;
       }
 
+      function isNodeOnline(node) {
+        if (!node || typeof node !== "object") return false;
+        const value = node.online;
+        return value === true || value === 1 || String(value).toLowerCase() === "true";
+      }
+
       // Strict valve normalizer from hardened index.html: never silently maps unknown -> CLOSED
       function normalizeValve(value) {
-        const v = String(value).toUpperCase();
-        if (value === true || value === 1 || v === "OPEN") return "OPEN";
-        if (value === false || value === 0 || v === "CLOSED") return "CLOSED";
+        if (value === null || value === undefined || value === "") return "UNKNOWN";
+        const v = String(value).trim().toUpperCase();
+        if (value === true || value === 1 || v === "OPEN" || v === "ON" || v === "1" || v === "TRUE") return "OPEN";
+        if (value === false || value === 0 || v === "CLOSED" || v === "OFF" || v === "0" || v === "FALSE") return "CLOSED";
         if (v === "PENDING") return "PENDING";
         return "UNKNOWN";
       }
@@ -2728,10 +2740,78 @@
         });
       }
 
+      // Accept the current master JSON format and common wrapped/legacy formats.
+      // The current KE006 firmware publishes { masterId, nodes: [...] }.
+      function normalizeMasterPayload(payload, mappedMasterId) {
+        if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+
+        let data = payload;
+        if (data.data && typeof data.data === "object" && !Array.isArray(data.data)) {
+          data = data.data;
+        } else if (data.telemetry && typeof data.telemetry === "object" && !Array.isArray(data.telemetry)) {
+          data = data.telemetry;
+        }
+
+        const normalized = Object.assign({}, data);
+        normalized.masterId = mappedMasterId;
+
+        // Handle a single-node payload from older test firmware without
+        // changing the normal multi-node master payload.
+        if (!Array.isArray(normalized.nodes)) {
+          const looksLikeNode = pickField(normalized, ["id", "nodeId", "slaveId"]) !== undefined;
+          if (looksLikeNode) {
+            normalized.nodes = [Object.assign({}, normalized, {
+              id: pickField(normalized, ["id", "nodeId", "slaveId"]),
+              flow: pickField(normalized, ["flow", "flow_rate", "flowRate"]),
+              total: pickField(normalized, ["total", "volume_total", "volumeTotal"]),
+              m1: pickField(normalized, ["m1", "moisture1", "soil_moisture_1", "soilMoisture1"]),
+              m2: pickField(normalized, ["m2", "moisture2", "soil_moisture_2", "soilMoisture2"]),
+              temp: pickField(normalized, ["temp", "temperature"]),
+              hum: pickField(normalized, ["hum", "humidity"])
+            })];
+          } else {
+            normalized.nodes = [];
+          }
+        }
+
+        // Keep only genuine node records. Corrupted LoRa fragments sometimes
+        // surface as IDs such as "A\uFFFD S1|..."; never render or count them.
+        // A valid ID is 1-8 ASCII letters, digits, underscores or hyphens.
+        const uniqueNodes = new Map();
+        normalized.nodes.forEach(function (node) {
+          if (!node || typeof node !== "object" || Array.isArray(node)) return;
+          const n = Object.assign({}, node);
+          if (n.id === undefined) n.id = pickField(n, ["nodeId", "slaveId"]);
+          if (n.flow === undefined) n.flow = pickField(n, ["flow_rate", "flowRate"]);
+          if (n.total === undefined) n.total = pickField(n, ["volume_total", "volumeTotal"]);
+          if (n.m1 === undefined) n.m1 = pickField(n, ["moisture1", "soil_moisture_1", "soilMoisture1"]);
+          if (n.m2 === undefined) n.m2 = pickField(n, ["moisture2", "soil_moisture_2", "soilMoisture2"]);
+          if (n.temp === undefined) n.temp = pickField(n, ["temperature"]);
+          if (n.hum === undefined) n.hum = pickField(n, ["humidity"]);
+          if (n.rssi === undefined) n.rssi = pickField(n, ["lora_rssi", "signal_rssi"]);
+
+          const rawId = n.id;
+          const id = rawId === undefined || rawId === null ? "" : String(rawId).trim();
+          if (!NODE_ID_RE.test(id)) {
+            console.warn("AquaSense: ignored telemetry with invalid node ID:", rawId);
+            return;
+          }
+          n.id = id;
+          // If a payload accidentally repeats an ID, retain the latest record.
+          uniqueNodes.set(id, n);
+        });
+        normalized.nodes = Array.from(uniqueNodes.values());
+
+        return normalized;
+      }
+
       function ingestMasterTelemetry(data, mappedMasterId) {
         if (!mappedMasterId || !masterTopicConfigs.has(mappedMasterId)) {
           return;
         }
+
+        data = normalizeMasterPayload(data, mappedMasterId);
+        if (!data) return;
 
         const prev = masters.get(mappedMasterId) || { data: null, lastDataAt: 0, dataTs: 0, masterOffline: false };
         const merged = Object.assign({}, prev.data || {}, data);
@@ -2826,8 +2906,23 @@
           showToast("Selected master node has no mapped command topic.", "danger");
           return false;
         }
-        mqttClient.publish(cfg.cmdTopic, JSON.stringify(command), { qos: 0, retain: false });
-        return true;
+        try {
+          mqttClient.publish(cfg.cmdTopic, JSON.stringify(command), { qos: 0, retain: false }, function (err) {
+            if (err) {
+              console.error("MQTT command publish failed:", err);
+              showToast("Command could not be published to the broker. Check the connection and command topic.", "danger");
+              pendingCommands.forEach(function (entry, key) {
+                if (key.indexOf(targetMaster + ":") === 0) pendingCommands.delete(key);
+              });
+              renderActiveMasterView();
+            }
+          });
+          return true;
+        } catch (err) {
+          console.error("MQTT command publish exception:", err);
+          showToast("Command could not be published: " + (err.message || "MQTT error"), "danger");
+          return false;
+        }
       }
 
       function requestPumpToggle(nextOn) {
@@ -3148,29 +3243,35 @@
         updateAnimatedWaterTank(levelPercent, sensorOk);
 
         // Customer Nodes scoped to active master + sum of node outflow rates
-        const nodes = Array.isArray(data.nodes) ? data.nodes : [];
+        const nodes = Array.isArray(data.nodes) ? data.nodes.filter(function (n) {
+          const rawId = n && pickField(n, ["id", "nodeId", "slaveId"]);
+          return n && typeof n === "object" && NODE_ID_RE.test(String(rawId === undefined || rawId === null ? "" : rawId).trim());
+        }) : [];
+        // Only online, valid nodes contribute to live outflow. Offline nodes may
+        // remain visible for diagnostics, but their retained readings are stale.
         let nodesFlowSum = 0;
-        let hasNodeFlow = false;
+        let hasOnlineNodeFlow = false;
         nodes.forEach(function (n) {
-          if (!n || typeof n !== "object") return;
+          if (!isNodeOnline(n)) return;
           const rawNodeFlow = pickField(n, ["flow", "flow_rate", "flowRate"]);
           const numNodeFlow = Number(rawNodeFlow);
-          if (rawNodeFlow !== undefined && rawNodeFlow !== null && rawNodeFlow !== "" && Number.isFinite(numNodeFlow)) {
+          if (rawNodeFlow !== undefined && rawNodeFlow !== null && rawNodeFlow !== "" && Number.isFinite(numNodeFlow) && numNodeFlow >= 0) {
             nodesFlowSum += numNodeFlow;
-            hasNodeFlow = true;
+            hasOnlineNodeFlow = true;
           }
         });
 
+        const onlineNodeCountForFlow = nodes.filter(isNodeOnline).length;
         const nodesFlowEl = document.getElementById("nodesTotalFlow");
-        if (nodes.length === 0) {
+        if (onlineNodeCountForFlow === 0) {
           nodesFlowEl.textContent = "0.00 L/min";
         } else {
-          nodesFlowEl.textContent = (hasNodeFlow ? nodesFlowSum.toFixed(2) : "--") + " L/min";
+          nodesFlowEl.textContent = (hasOnlineNodeFlow ? nodesFlowSum.toFixed(2) : "--") + " L/min";
         }
 
         const masterFlowNum = Number(masterFlow);
         const hasMasterFlow = masterFlow !== undefined && masterFlow !== null && masterFlow !== "" && Number.isFinite(masterFlowNum);
-        const effectiveOutflow = hasNodeFlow ? nodesFlowSum : (nodes.length === 0 ? 0 : NaN);
+        const effectiveOutflow = onlineNodeCountForFlow === 0 ? 0 : (hasOnlineNodeFlow ? nodesFlowSum : NaN);
         const netFlowEl = document.getElementById("netTankFlow");
         if (hasMasterFlow && Number.isFinite(effectiveOutflow)) {
           const netFlow = masterFlowNum - effectiveOutflow;
@@ -3185,14 +3286,18 @@
           Number.isFinite(effectiveOutflow) ? effectiveOutflow : null
         );
 
-        const onlineCount = nodes.filter(function (n) {
-          return n && (n.online === true || n.online === 1 || String(n.online).toLowerCase() === "true");
-        }).length;
+        const onlineCount = nodes.filter(isNodeOnline).length;
 
         document.getElementById("nodeCount").textContent = String(nodes.length);
         document.getElementById("activeNodesOnlineBadge").textContent = onlineCount + " online";
         document.getElementById("activeNodesOnlineBadge").className = "badge tabular " + (onlineCount > 0 ? "badge-success" : "badge-neutral");
-        document.getElementById("nodesScopeNote").textContent = "Showing " + nodes.length + " node" + (nodes.length === 1 ? "" : "s") + " on Master " + selectedMasterId;
+        const lastPacketAge = record && record.lastDataAt
+          ? Math.max(0, Math.round((Date.now() - record.lastDataAt) / 1000))
+          : null;
+        document.getElementById("nodesScopeNote").textContent =
+          "Showing " + nodes.length + " node" + (nodes.length === 1 ? "" : "s") +
+          " on Master " + selectedMasterId +
+          (lastPacketAge === null ? "" : " · Master update " + lastPacketAge + "s ago");
 
         renderCustomerNodes(nodes);
       }
@@ -3339,10 +3444,24 @@
           return;
         }
 
+        // Defensive UI boundary: never render malformed IDs, even if a caller
+        // bypasses normalizeMasterPayload for any reason.
+        const safeNodes = nodes.filter(function (node) {
+          const rawId = node && pickField(node, ["id", "nodeId", "slaveId"]);
+          return node && typeof node === "object" && NODE_ID_RE.test(String(rawId === undefined || rawId === null ? "" : rawId).trim());
+        });
+        if (safeNodes.length === 0) {
+          const empty = el("div", "empty-state");
+          empty.appendChild(el("h3", null, "No Valid Customer Nodes"));
+          empty.appendChild(el("p", null, "Malformed or unidentified node records were ignored. Waiting for valid node telemetry."));
+          container.appendChild(empty);
+          return;
+        }
+
         const q = nodeSearchQuery.trim().toLowerCase();
-        const filtered = nodes.filter(function (node) {
-          const id = String(pickField(node, ["id", "nodeId"]) || "--");
-          const isOnline = node.online === true || node.online === 1 || String(node.online).toLowerCase() === "true";
+        const filtered = safeNodes.filter(function (node) {
+          const id = String(pickField(node, ["id", "nodeId", "slaveId"]) || "--");
+          const isOnline = isNodeOnline(node);
           if (q && id.toLowerCase().indexOf(q) === -1) return false;
           if (nodeStatusFilter === "online" && !isOnline) return false;
           if (nodeStatusFilter === "offline" && isOnline) return false;
@@ -3358,9 +3477,9 @@
         }
 
         filtered.forEach(function (node) {
-          const id = String(pickField(node, ["id", "nodeId"]) ?? "--");
+          const id = String(pickField(node, ["id", "nodeId", "slaveId"]) ?? "--").trim();
           const idOk = NODE_ID_RE.test(id);
-          const online = node.online === true || node.online === 1 || String(node.online).toLowerCase() === "true";
+          const online = isNodeOnline(node);
 
           const valve1 = normalizeValve(node.valve1);
           const valve2 = normalizeValve(node.valve2);
